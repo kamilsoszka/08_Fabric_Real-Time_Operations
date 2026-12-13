@@ -1,309 +1,204 @@
-# Microsoft Fabric Real-Time Operations Monitoring
+# 08_Fabric_Real-Time_Operations
 
-[![Microsoft Fabric](https://img.shields.io/badge/Microsoft_Fabric-Real--Time_Intelligence-742774)](#)
-[![Eventhouse](https://img.shields.io/badge/Eventhouse-KQL_Database-0078D4)](#)
-[![Eventstream](https://img.shields.io/badge/Fabric-Eventstream-0078D4)](#)
-[![KQL](https://img.shields.io/badge/KQL-Operational_Telemetry-00A4EF)](#)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+![Microsoft Fabric](https://img.shields.io/badge/Microsoft%20Fabric-Real--Time%20Intelligence-0078D4?style=flat-square)
+![Eventhouse](https://img.shields.io/badge/Eventhouse-KQL%20Database-2B579A?style=flat-square)
+[![CI](https://github.com/kamilsoszka/08_Fabric_Real-Time-Operations/actions/workflows/ci.yml/badge.svg)](https://github.com/kamilsoszka/08_Fabric_Real-Time-Operations/actions/workflows/ci.yml)
 
-A Microsoft Fabric portfolio project for monitoring equipment telemetry with Eventhouse, a KQL database, Eventstream, a Fabric Notebook, a KQL Queryset, Real-Time Dashboards, and an Activator rule. The solution demonstrates operational analytics, threshold-based alerting, native Fabric Git integration, and source-controlled Real-Time Intelligence artifacts.
+## TL;DR
 
-> [!NOTE]
-> The baseline implementation was built on a static 10-row sample telemetry dataset. The workspace has since been expanded with a full live-streaming architecture: a Notebook (`Notebook_1`) generates synthetic telemetry, routes it via Eventstream (`es_ops_test`) into the Eventhouse, and visualizes it on a secondary Real-Time Dashboard (`Real-Time Operations Dashboard - Streaming`).
+Industrial telemetry pipelines built on traditional batch Lakehouse architectures introduce minutes-to-hours of blind spots between sensor emission and anomaly detection. **08_Fabric_Real-Time_Operations** eliminates that latency gap by implementing a streaming ingestion, risk-classification, and alerting pipeline on **Microsoft Fabric Real-Time Intelligence**.
 
-## Solution overview
+A Python telemetry generator (`Notebook_1`) emits 11-column equipment events over the Event Hubs protocol into a Fabric Eventstream (`es_ops_test`), which routes payloads directly into the `operations_events` table inside an Eventhouse KQL database (`eh_real_time_operations`). From the Eventhouse, the architecture fans out to KQL Querysets for ad-hoc diagnostics, Real-Time Dashboards for live operational monitoring, and Activator for automated threshold alerting. Code quality and telemetry contract adherence are enforced outside Fabric via a GitHub Actions CI pipeline (`.github/workflows/ci.yml`) executing `pytest` (`test_data_quality.py`) on every push to `main`.
 
-The solution stores equipment telemetry in the `eh_real_time_operations` KQL database (including the `operations_events` table) and uses Real-Time Intelligence components to:
+## Table of Contents
 
-- generate and route live synthetic operational telemetry via Python (`Notebook_1`) and Eventstream (`es_ops_test`)
-- detect critical operating conditions and power live dashboard analytics (`Operations_Analytics`)
-- compare equipment and facilities
-- visualize temperature trends and streaming telemetry across Real-Time Dashboards
-- monitor operational status
-- evaluate temperature thresholds with Activator
+- [Business Scenario](#business-scenario)
+- [Architecture](#architecture)
+- [Data Contract](#data-contract-operations_events)
+- [Key Engineering Decisions](#key-engineering-decisions)
+- [Project Evidence](#project-evidence)
+- [CI/CD & Testing](#cicd--testing)
+- [Validation Results](#validation-results)
+- [Known Limitations](#known-limitations)
+- [How to Reproduce](#how-to-reproduce)
+- [License](#license)
 
-### Fabric items
+## Business Scenario
 
-| Item | Fabric type | Git status (at capture) | Purpose |
-| --- | --- | --- | --- |
-| `eh_real_time_operations` | Eventhouse | Synced | Hosts the Real-Time Intelligence data layer. |
-| `eh_real_time_operations` | KQL Database | Synced | Stores the `operations_events` telemetry table. |
-| `es_ops_test` | Eventstream | Uncommitted | Ingests live synthetic JSON telemetry from `Notebook_1` (custom endpoint) and routes it into `eh_real_time_operations`. |
-| `Notebook_1` | Notebook | Uncommitted | Simulates live telemetry data and sends it to Eventstream via Python (Azure Event Hub SDK). |
-| `Operations_Analytics` | KQL Queryset | Uncommitted | Stores the 4 reusable KQL queries used for live dashboard analytics. |
-| `Real-Time Operations Dashboard` | Real-Time Dashboard | Synced | Presents four baseline operational-monitoring visuals. |
-| `Real-Time Operations Dashboard - Streaming` | Real-Time Dashboard | Uncommitted | Presents four live streaming visuals built on top of `Operations_Analytics` queries. |
-| `Critical Equipment Temperature Activator` | Activator | Synced | Evaluates equipment-level temperature conditions and records activations. |
+Manufacturing and industrial facilities rely on continuous telemetry (temperature, vibration, pressure, and energy consumption) to detect mechanical degradation before catastrophic failure occurs. When equipment experiences thermal runaway or bearing failure, deterioration happens in seconds or minutes, not hours.
+
+Batch-oriented ETL pipelines (e.g., scheduled Spark jobs landing Parquet/Delta tables every 15–60 minutes) are structurally unsuited for operational alerting. By the time a batch dashboard refreshes, an asset may have already tripped offline, causing unplanned downtime and cascading production losses.
+
+This project addresses the operational requirement for:
+
+- **Sub-second ingestion and visibility** across distributed facilities and equipment assets.
+- **Deterministic risk classification** that flags hazardous operating conditions (`temperature_c > 85.0°C` or `vibration_mm_s > 8.0`) immediately upon arrival.
+- **Automated incident notification** decoupled from manual dashboard polling, while retaining full raw telemetry in an analytical store for post-incident root-cause analysis.
 
 ## Architecture
 
+### End-to-End Data Flow
+
 ```text
-Static sample telemetry / Notebook_1 (Python + azure-eventhub)
+Notebook_1 (Telemetry Generator, Python + azure-eventhub SDK)
         |
+        | AMQP / Event Hubs Protocol (SAS Key)
         v
-es_ops_test (Eventstream custom endpoint)
+Eventstream (es_ops_test) - Custom App Source -> Eventhouse Sink
         |
+        | Direct Streaming Ingestion
         v
-eh_real_time_operations Eventhouse
+Eventhouse (eh_real_time_operations) - KQL Table: operations_events
         |
-        v
-eh_real_time_operations KQL Database
-        |
-        +------------------------------+-----------------------------------+-------------------------------+
-        |                              |                                   |                               |
-        v                              v                                   v                               v
-Real-Time Operations Dashboard   Real-Time Operations Dashboard    Operations_Analytics            Fabric Activator
-4 baseline KQL visuals           - Streaming (4 live visuals)      4 core KQL queries              equipment-level rule
+        +---> KQL Queryset (Ad-hoc)
+        +---> Real-Time Dashboard (>= 85°C)
+        +---> Activator Alert Rule (> 85°C)
 ```
 
-## Telemetry schema
+### Data Contract (`operations_events`)
 
-The `operations_events` table contains 11 columns:
+All events ingested into the Eventhouse `operations_events` table strictly adhere to an 11-column schema:
 
-| Column | KQL type | Meaning |
-| --- | --- | --- |
-| `event_id` | `string` | Unique event identifier. |
-| `event_time` | `datetime` | Event timestamp. |
-| `facility_id` | `string` | Facility identifier. |
-| `equipment_id` | `string` | Equipment identifier. |
-| `event_type` | `string` | Event category. |
-| `severity` | `string` | Severity classification. |
-| `temperature_c` | `real` | Temperature in degrees Celsius. |
-| `vibration_mm_s` | `real` | Vibration velocity in millimetres per second. |
-| `pressure_bar` | `real` | Pressure in bar. |
-| `energy_kw` | `real` | Power in kilowatts. |
-| `status` | `string` | Operational status. |
+| Column Name | KQL Type | Nullable | Description |
+|---|---|---|---|
+| `event_id` | `string` | No | Unique UUID identifying each telemetry event |
+| `event_time` | `datetime` | No | UTC timestamp of event generation |
+| `facility_id` | `string` | No | Identifier for the physical plant or site |
+| `equipment_id` | `string` | No | Identifier for the monitored asset |
+| `event_type` | `string` | No | Classification of event (e.g., telemetry, warning, fault) |
+| `severity` | `string` | No | Evaluated risk level (e.g., Normal, Warning, Critical) |
+| `temperature_c` | `real` | No | Measured equipment temperature in degrees Celsius |
+| `vibration_mm_s` | `real` | No | Measured vibration velocity in mm/s |
+| `pressure_bar` | `real` | No | Operating pressure in bar |
+| `energy_kw` | `real` | No | Electrical power consumption in kilowatts |
+| `status` | `string` | No | Operational state of the equipment |
 
-### Verified baseline sample profile
+## Key Engineering Decisions
 
-| Metric | Result |
-| --- | ---: |
-| Rows | 10 |
-| Distinct event IDs | 10 |
-| Duplicate event IDs | 0 |
-| Facilities | 3 |
-| Equipment identifiers | 9 |
-| Event types | 3 |
-| Severity levels | 3 |
-| Status values | 4 |
-| Missing required identifiers | 0 |
-| Missing event timestamps | 0 |
-| Rows with missing measurements | 0 |
-| Rows outside broad technical validation ranges | 0 |
-| Event-time range | 2026-11-06 18:00:00 to 2026-11-06 18:09:00 UTC |
-| Maximum observed temperature | 96.4 °C |
-| Observed vibration range | 1.8 to 10.1 mm/s |
+### Eventhouse (KQL) vs. Lakehouse (Delta/Spark)
 
-Observed category values include:
+For the hot-path telemetry store, **Eventhouse (KQL)** was chosen over a Lakehouse (Delta Lake) architecture. While a Lakehouse is optimal for batch transformations, historical joins, and ML feature stores, it introduces significant operational friction for high-frequency, append-only streaming telemetry:
 
-- `event_type`: `Telemetry`, `Anomaly`, `Maintenance`
-- `severity`: `Low`, `Medium`, `High`
-- `status`: `Running`, `Warning`, `Critical`, `Maintenance`
+| Architectural Dimension | Eventhouse (KQL Database) — **Selected** | Lakehouse (Delta / Spark) — Rejected for Hot Path |
+|---|---|---|
+| **Ingestion Latency** | Sub-second streaming ingestion directly from Eventstream with immediate query availability. | Spark Structured Streaming introduces micro-batch scheduling overhead, checkpoint I/O, and driver startup latency. |
+| **Small-File Compaction** | Managed automatically by the Kusto engine via background shard merging and extent sealing; zero user tuning required. | High-frequency streaming generates thousands of small Parquet files, degrading read performance unless mitigated via scheduled `OPTIMIZE` and `VACUUM` jobs. |
+| **Query Concurrency & Caching** | Native hot-cache (SSD/RAM) and inverted indexes handle high-concurrency dashboard polling and Activator evaluations with predictable millisecond latency. | SQL Analytics Endpoint / Spark queries incur cold-start penalties and file-listing overhead when scanned repeatedly by live dashboards and alert rules. |
+| **Time-Series & Alerting Fit** | KQL provides native time-series operators (`bin()`, `arg_max()`, `make-series`) and direct integration with Fabric Activator triggers. | Requires custom SQL windowing or Spark streaming state management to replicate continuous threshold evaluation. |
 
-## Real-Time Dashboards
+### Decoupled CI/CD Validation
 
-### 1. Real-Time Operations Dashboard (Baseline)
+Microsoft Fabric's native Git integration synchronizes workspace metadata, but does not enforce pre-merge testing, syntax checks, or data-contract verification. To compensate for this platform gap, Python producer logic and data-quality assertions are decoupled into testable modules validated by GitHub Actions prior to workspace deployment.
 
-The baseline dashboard contains four visuals:
+## Project Evidence
 
-1. **Critical Events**: KPI for events classified as critical.
-2. **Maximum Temperature by Equipment (°C)**: column chart comparing maximum equipment temperature.
-3. **Average Temperature by Facility**: bar chart comparing facilities.
-4. **Average Temperature Over Time**: time-series chart ordered by `event_time`.
+**Workspace Topology**
 
-The dashboard uses the `eh_real_time_operations` KQL database as its data source and applies a one-hour dashboard time range.
+![Workspace](screenshots/01-workspace.png)
 
-### 2. Real-Time Operations Dashboard - Streaming
+**Eventstream Ingestion & Routing (`es_ops_test`)**
 
-The streaming dashboard contains four live visuals built on top of `Operations_Analytics` queries:
+![Eventstream](screenshots/02-eventstream.png)
 
-1. **Critical Events**: KPI for immediate threshold breaches (`temp >= 85°C` or `vib >= 8.0`).
-2. **Equipment Status Distribution**: Pie chart showing real-time fleet health.
-3. **Average Temperature Over Time**: Time-series chart (1-minute bins).
-4. **Risk Score by Equipment**: Bar chart prioritizing maintenance based on a custom KQL formula.
+**Eventhouse Schema & KQL Queryset (`operations_events`)**
 
-### Critical-event logic
+![KQL Queryset](screenshots/03-kql-queryset.png)
 
-The baseline dashboard classification uses the following logic:
+**Real-Time Dashboard Monitoring**
 
-```kql
-status == "Critical"
-or temperature_c >= 85.0
-or vibration_mm_s >= 8.0
+![Real-Time Dashboard](screenshots/04-realtime-dashboard.png)
+
+**Activator Temperature Alert Rule**
+
+![Activator](screenshots/05-activator.png)
+
+**GitHub Actions CI Pipeline Execution**
+
+![CI Pipeline](screenshots/06-ci-pipeline.png)
+
+## CI/CD & Testing
+
+Continuous Integration is automated via GitHub Actions (`.github/workflows/ci.yml`), triggering on every push to the `main` branch.
+
+### Pipeline Stages
+
+1. **Environment Provisioning**: spins up an `ubuntu-latest` runner, checks out the repository, configures Python, and installs test/runtime dependencies (`pytest`, `azure-eventhub`, etc.).
+2. **Python Syntax Validation**: compiles Python source files (`py_compile` / AST verification) to catch syntax regressions before code is synchronized into Fabric.
+3. **Data-Quality & Business Logic Testing (`pytest`)**: executes `test_data_quality.py`, verifying:
+   - **Payload Schema Integrity**: every generated event contains all 11 required columns matching the `operations_events` contract.
+   - **Non-Null Constraints**: no null or empty values across critical keys and sensor metrics.
+   - **Severity Classification Logic**: records meeting `temperature_c > 85.0` or `vibration_mm_s > 8.0` are deterministically classified as `"Critical"`.
+
+Run tests locally before committing:
+
+```bash
+pytest test_data_quality.py -v
 ```
 
-The Activator rule is configured as an equipment-level temperature rule evaluated every five minutes. Its documented temperature condition is greater than `85 °C`.
+## Validation Results
 
-> [!IMPORTANT]
-> The dashboard uses `temperature_c >= 85.0`, while the Activator rule uses a strict `> 85` threshold. A reading of exactly `85.0 °C` is therefore critical on the dashboard but does not satisfy the Activator temperature condition. This difference is documented explicitly and should be changed only through the Microsoft Fabric user interface if a single business threshold is required.
+An end-to-end data-quality audit was conducted against the generated synthetic telemetry dataset ingested into `operations_events`:
 
-## KQL Queryset (`Operations_Analytics`) & Notebook (`Notebook_1`)
+- **Dataset Volume**: exactly 30 rows of synthetic telemetry validated.
+- **Uniqueness**: 0 duplicate `event_id`s detected across the dataset.
+- **Completeness (Identifiers)**: 0 missing `facility_id` and 0 missing `equipment_id` values.
+- **Completeness (Sensor Readings)**: 0 missing `temperature_c` and 0 missing `vibration_mm_s` readings.
+- **Domain Validity**: all numeric telemetry fields (`temperature_c`, `vibration_mm_s`, `pressure_bar`, `energy_kw`) fall within valid, physically plausible operating ranges.
+- **Threshold Logic Verification**: automated `pytest` checks confirm that boundary conditions classifying `temperature_c > 85.0°C` or `vibration_mm_s > 8.0` as `"Critical"` execute accurately without regression.
 
-- **`Operations_Analytics`**: Contains 4 core queries (Critical Count, Risk Score, Time Series, Status Distribution) used to power the streaming dashboard.
-- **`Notebook_1`**: A Python notebook using `azure-eventhub` to generate synthetic JSON telemetry (temperatures, vibration) and stream it to the `es_ops_test` custom endpoint.
+## Known Limitations
 
-## Activator behavior and capacity note
+The following architectural trade-offs and platform constraints are explicitly documented to reflect production-readiness realities.
 
-The Activator evaluates each `equipment_id` every five minutes. With nine equipment identifiers, this produces up to:
+### 1. Security: Hardcoded Connection String Placeholder (`Notebook_1`)
 
-```text
-12 evaluations per hour × 24 hours × 9 equipment identifiers = 2,592 evaluated rows per day
-```
+- **Constraint**: `Notebook_1` contains a hardcoded placeholder for the Eventstream SAS connection string. Azure Key Vault and `mssparkutils.credentials` integration are deliberately excluded from this demonstration scope.
+- **Operational Impact**: the operator must manually insert a valid Eventstream connection string into `Notebook_1` prior to execution and ensure the secret is stripped before committing changes to Git. Not suitable for production without secret-store backing.
 
-In the trial environment, Activator accounted for approximately 74% of Eventhouse query activity during observation. This is acceptable for a short portfolio demonstration, so stop or disable the rule (as well as any continuous Notebook/Eventstream runs) when continuous evaluation is no longer needed, especially on limited trial capacity.
+### 2. Disaster Recovery (DR) Failure on KQL Real-Time Dashboard
 
-## Native Fabric Git integration
+- **Constraint**: attempting a clean-workspace restoration via Microsoft Fabric's native Git integration fails when importing the KQL Real-Time Dashboard artifact, raising a Microsoft platform validation error: `InvalidArtifactDefinitionFormat`.
+- **Operational Impact**: native Git sync cannot serve as a standalone DR strategy for the visualization layer. If the workspace is lost or migrated to a clean tenant/workspace, the Real-Time Dashboard must be recreated manually against `eh_real_time_operations` or promoted via Fabric Deployment Pipelines from an intact upstream workspace.
 
-The workspace (`08_Fabric Real-Time Operations`) is connected to the `main` branch of `kamilsoszka/08_Fabric-Real-Time-Operations`.
+### 3. Threshold Boundary Discrepancy (Activator vs. Dashboard)
 
-Currently synchronized baseline artifacts in Git:
+- **Constraint**: the Activator alert rule evaluates a strict greater-than threshold (`temperature_c > 85°C`), whereas the Real-Time Dashboard applies a greater-than-or-equal threshold (`temperature_c >= 85°C`).
+- **Operational Impact**: a telemetry reading of exactly 85.0°C will trigger visual alert formatting on the Real-Time Dashboard without firing an automated notification in Activator. Aligning both expressions to `>= 85.0` or `> 85.0` is tracked as a configuration remediation item.
 
-```text
-08_Fabric-Real-Time-Operations/
-├── Critical Equipment Temperature Activator.Reflex/
-├── Real-Time Operations Dashboard.KQLDashboard/
-├── eh_real_time_operations.Eventhouse/
-├── LICENSE
-└── README.md
-```
+## How to Reproduce
 
-Additional Fabric items added in the workspace (committed via Fabric Source control):
+### Prerequisites
 
-- `es_ops_test.Eventstream/`
-- `Notebook_1.Notebook/`
-- `Operations_Analytics.KQLQueryset/`
-- `Real-Time Operations Dashboard - Streaming.KQLDashboard/`
+- A Microsoft Fabric workspace backed by an active Fabric capacity (F-SKU or Fabric Trial) with Real-Time Intelligence enabled.
+- A GitHub fork or clone of `08_Fabric_Real-Time_Operations`.
 
-The KQL database is represented within the Eventhouse artifact rather than as a separate top-level repository folder.
+### Step-by-Step Deployment
 
-### Source-control policy
+1. **Connect Workspace via Fabric Git Integration**
+   - Create a new, clean workspace in Microsoft Fabric.
+   - Navigate to **Workspace settings > Git integration**.
+   - Connect to your GitHub repository on the `main` branch and initiate **Sync**.
+   - **DR Workaround**: if the sync fails on the Real-Time Dashboard artifact with `InvalidArtifactDefinitionFormat`, exclude the dashboard item from the Git sync directory, allow `Notebook_1`, `es_ops_test`, `eh_real_time_operations`, the KQL Queryset, and Activator to deploy, and recreate the Real-Time Dashboard manually.
 
-- Fabric item definitions are generated and committed through native Microsoft Fabric Git integration.
-- Fabric-generated JSON and platform metadata are not edited manually in GitHub.
-- Functional changes to Eventhouse, the KQL database, Eventstream, Notebook, KQL Queryset, Real-Time Dashboards, or Activator are made in Microsoft Fabric and then committed through the Fabric Source control panel.
-- Manual repository content is limited to project documentation and licensing.
+2. **Retrieve the Eventstream Connection String**
+   - Open the Eventstream item (`es_ops_test`) in your Fabric workspace.
+   - Select the **Custom App** source node connected to `eh_real_time_operations`.
+   - Under **SAS Key Authentication**, copy the **Connection string-primary key**.
 
-## Git restoration test
+3. **Insert Connection String into `Notebook_1`**
+   - Open `Notebook_1` in the Fabric workspace.
+   - Locate the connection string placeholder variable near the top of the producer script and paste the Eventstream SAS connection string copied in Step 2.
+   - **Do not commit the populated notebook back to Git.**
 
-A clean-workspace restoration test was previously performed twice against the `main` branch for the baseline four items.
+4. **Run the Telemetry Generator**
+   - Start or attach the default Fabric Spark session for `Notebook_1`.
+   - Execute **Run all** to generate and stream the 30-row synthetic telemetry batch (or continuous stream) into `es_ops_test`.
 
-### Verified behavior
-
-- The source workspace synchronized the baseline Fabric items successfully.
-- Native folders for Activator, Eventhouse, and Real-Time Dashboard were committed by Microsoft Fabric.
-- The source dashboard remained functional and displayed all four visuals.
-- Re-saving the dashboard in Fabric generated and committed a new native definition.
-
-### Current limitation
-
-Creation of the Real-Time Dashboard in a new empty workspace failed with:
-
-```text
-Error code: InvalidArtifactDefinitionFormat
-Error message: Invalid payload in definition part
-Affected artifact: Real-Time Operations Dashboard.KQLDashboard
-```
-
-The same error occurred after Fabric regenerated and recommitted `RealTimeDashboard.json`. The generated definition was not manually modified. Because the Git update was transactional, the target workspace remained empty after the failed operation.
-
-**Restoration status:**
-
-| Scope | Result |
-| --- | --- |
-| Source workspace functionality | PASS (baseline and live-streaming pipeline verified) |
-| Native Fabric-to-Git synchronization | PASS |
-| Full restoration into a clean workspace | FAIL (last tested on baseline; blocked by Fabric KQL Dashboard definition validation) |
-| Manual modification of Fabric-generated definitions | Not used |
-
-This repository must not be presented as fully recoverable through Fabric Git until Microsoft Fabric accepts all native definitions—including KQL Dashboards—in a clean workspace.
-
-## Validation checklist
-
-### Data & ingestion layer
-
-- [x] `operations_events` has 11 correctly typed columns.
-- [x] All 10 baseline sample events have unique `event_id` values.
-- [x] Required identifiers and timestamps are populated.
-- [x] Telemetry measurements are populated.
-- [x] Measurement columns use the KQL `real` type.
-- [x] Event timestamps use the KQL `datetime` type.
-- [x] Eventstream (`es_ops_test`) and Notebook (`Notebook_1`) committed and verified end-to-end.
-
-### Analytics & Dashboards
-
-- [x] All four baseline visuals render in the source workspace.
-- [x] Dashboard queries run against `eh_real_time_operations`.
-- [x] Temperature units are shown in the equipment visual title.
-- [x] Critical-event logic is documented.
-- [x] `Operations_Analytics` KQL Queryset and streaming dashboard committed and documented.
-- [ ] Dashboard creation from Git succeeds in a clean workspace. Currently blocked by a Fabric definition-validation error (retest pending after new commits).
-
-### Activator
-
-- [x] Rule is grouped by `equipment_id`.
-- [x] Rule is evaluated every five minutes.
-- [x] Three test activations were observed.
-- [x] Capacity impact was reviewed.
-- [ ] Dashboard and Activator boundary semantics are identical. They currently differ at exactly `85.0 °C`.
-
-## Reproduction guidance
-
-### Preferred path
-
-Use native Microsoft Fabric Git integration:
-
-1. Create an empty Fabric workspace on a supported capacity.
-2. Open **Workspace settings** and select **Git integration**.
-3. Select **GitHub**.
-4. Connect to `kamilsoszka/08_Fabric-Real-Time-Operations`.
-5. Select the `main` branch.
-6. Leave the Git folder empty because artifacts are stored at the repository root.
-7. Select **Connect and sync**.
-8. Review the result in the workspace and Source control panel.
-
-> [!WARNING]
-> At the time of the documented test, the update failed while creating `Real-Time Operations Dashboard` with `InvalidArtifactDefinitionFormat`. Do not manually edit the Fabric-generated definition merely to bypass this limitation. Retest after committing the updated workspace items and after relevant Microsoft Fabric updates.
-
-### Manual reconstruction fallback
-
-If the Git limitation persists, the source workspace remains the authoritative working implementation. A manual reconstruction should follow the documented architecture, schema, Eventstream/Notebook ingestion logic, dashboard visuals, KQL logic, and Activator settings. Manual reconstruction is a fallback, not proof that native Git disaster recovery works.
-
-## Security and operational considerations
-
-- The sample data is synthetic demonstration telemetry and contains no customer or production information.
-- `Pass-through identity` is used by the dashboard data-source connection.
-- Do not commit secrets, tokens, Eventstream SAS keys/connection strings, credentials, or private connection information (especially inside `Notebook_1`).
-- Validate workspace roles and GitHub permissions before connecting a new workspace.
-- Monitor Activator, Eventstream, and Notebook capacity usage on trial or constrained Fabric capacities.
-- Disable continuous rule evaluation and streaming generators when the demonstration is not actively needed.
-
-## AI-assisted development disclosure
-
-Developed by Kamil Soszka with AI assistance used as a development partner for architecture review, code refinement, documentation, validation, and troubleshooting. All environment operations, implementation decisions, testing, and final acceptance were performed by the project owner.
-
-## Skills demonstrated
-
-- Microsoft Fabric Real-Time Intelligence
-- Eventhouse and KQL Database
-- Eventstream ingestion and routing
-- Fabric Notebooks (Python & Azure Event Hub SDK telemetry simulation)
-- KQL Queryset & Kusto Query Language (KQL)
-- Real-Time Dashboard design (baseline & live streaming)
-- Fabric Activator rules
-- operational telemetry modeling
-- data-quality validation
-- native Fabric Git integration
-- reproducibility testing
-- technical documentation
-- capacity-awareness and troubleshooting
-
-## Known limitations
-
-- Live-streaming telemetry relies on on-demand execution of `Notebook_1` rather than an external industrial IoT broker.
-- Dashboard and Activator differ at the exact `85.0 °C` boundary.
-- Full clean-workspace restoration was previously blocked by a native Fabric KQL Dashboard definition error (`InvalidArtifactDefinitionFormat`).
-- Service-side identities, Eventstream endpoints, permissions, and runtime configuration must be validated separately in each workspace.
+5. **Verify Ingestion & Alerting**
+   - Open `eh_real_time_operations` and run the KQL Queryset (`operations_events | take 50`) to confirm all 11 columns are landing with sub-second latency.
+   - Inspect the Real-Time Dashboard to verify live metric updates and conditional formatting at `>= 85°C`.
+   - Open Activator to confirm trigger evaluation on incoming events exceeding 85°C (`> 85`).
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the terms described in the [LICENSE](LICENSE) file.
